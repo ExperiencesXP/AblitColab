@@ -25,8 +25,8 @@ def _build_parser() -> argparse.ArgumentParser:
     sub = p.add_subparsers(dest="command", required=True)
 
     # Common run command
-    run_p = sub.add_parser("run", help="Run a V1 mode (batch, session, qualify, accept, preflight)")
-    run_p.add_argument("--mode", required=True, choices=["batch", "session", "qualify", "accept", "preflight"])
+    run_p = sub.add_parser("run", help="Run a V1 mode (setup, batch, session, qualify, accept, preflight)")
+    run_p.add_argument("--mode", required=True, choices=["setup", "batch", "session", "qualify", "accept", "preflight"])
     run_p.add_argument("--drive-root", default="/content/drive/MyDrive/colab_llm")
     run_p.add_argument("--model-dir", default="/content/models/qwen3.8-flash-next-iq4xs")
     run_p.add_argument("--llama-server", default="/content/bin/llama-server")
@@ -193,6 +193,7 @@ def main(argv: list[str] | None = None) -> int:
         result = runner.run(session_callback=_run_cli_session if args.mode == "session" else None)
         print(json.dumps(result, indent=2))
         ok_exits = {
+            "setup_passed",
             "completed",
             "empty_batch",
             "preflight_passed",

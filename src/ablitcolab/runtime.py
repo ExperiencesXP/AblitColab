@@ -27,6 +27,8 @@ from ablitcolab.preflight import (
     build_pinned_llama_server,
     download_model_shards,
     run_preflight,
+    verify_hf_gated_access,
+    verify_llama_server_binary,
 )
 from ablitcolab.qualification import run_v1_qualification
 from ablitcolab.server import LlamaServerManager
@@ -34,7 +36,7 @@ from ablitcolab.session import DEFAULT_IDLE_TIMEOUT_SECONDS, InteractiveSession
 from ablitcolab.storage import DurableWriter, PublishVerification, StorageLayout
 
 
-VALID_V1_MODES: tuple[str, ...] = ("batch", "session", "qualify", "accept", "preflight")
+VALID_V1_MODES: tuple[str, ...] = ("setup", "batch", "session", "qualify", "accept", "preflight")
 
 
 def new_run_id(mode: str) -> str:
@@ -223,6 +225,49 @@ class V1Runner:
                     }
                     self._publish_status("empty_batch", summary["mode_result"])
                     return summary
+
+            # Cheap-runtime setup mode (T4/L4): build & cache sm_80 binary to Drive + verify gated HF access,
+            # without requiring an A100 or downloading the 101.6 GB model weights.
+            if self.config.mode == "setup":
+                self._publish_status("building_server_for_setup")
+                server_bin = self.config.llama_server_path
+                if self.config.auto_build_server:
+                    server_bin = build_pinned_llama_server(
+                        server_bin.parent,
+                        pin=self.config.pin,
+                        cuda_arch=self.config.cuda_arch,
+                        drive_cache_dir=self.layout.bin_dir,
+                        budget=self.budget,
+                    )
+                bin_check = verify_llama_server_binary(server_bin, pin=self.config.pin)
+                hub_check = (
+                    None
+                    if self.config.skip_hub_check
+                    else verify_hf_gated_access(
+                        manifest=self.config.manifest,
+                        include_mtp=self.config.include_mtp_download,
+                        token=self.config.hf_token,
+                        hf_api=self._hf_api,
+                    )
+                )
+                summary["mode_result"] = {
+                    "drive_root": str(self.layout.root),
+                    "drive_bin_cache": str(self.layout.bin_dir / self.config.pin.build_key),
+                    "cuda_arch": self.config.cuda_arch,
+                    "binary": bin_check.to_dict(),
+                    "hub": hub_check.to_dict() if hub_check is not None else "skipped",
+                    "weights_downloaded": False,
+                }
+                if not bin_check.ok:
+                    summary["exit_reason"] = "setup_failed:binary_mismatch"
+                    summary["failures"].append({"stage": "setup_binary", "message": bin_check.error})
+                elif hub_check is not None and not hub_check.ok:
+                    summary["exit_reason"] = "setup_failed:hub_access_failed"
+                    summary["failures"].append({"stage": "setup_hub", "message": hub_check.error})
+                else:
+                    summary["exit_reason"] = "setup_passed"
+                self._publish_status(summary["exit_reason"], summary["mode_result"])
+                return summary
 
             # Step 3: Optionally build/fetch cached pinned CUDA binary if auto_build_server=True
             server_bin = self.config.llama_server_path

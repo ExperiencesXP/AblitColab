@@ -114,3 +114,37 @@ def test_cli_manifest_outputs_pinned_revision(capsys: object) -> None:
     assert data["model_manifest"]["revision"] == "98eb3357afd966c25cadd082c7f830eafde7aa52"
     assert data["llama_cpp_pin"]["pr_number"] == 30592
     assert data["llama_cpp_pin"]["upstream_tag"] == "b12858"
+
+
+def test_v1_runner_setup_mode_skips_weight_download(
+    mock_llama_binary: Path,
+    tiny_test_manifest_and_files: tuple,
+    tmp_path: Path,
+) -> None:
+    manifest, _model_dir = tiny_test_manifest_and_files
+    drive_root = tmp_path / "drive_colab_llm"
+    empty_model_dir = tmp_path / "empty_models"
+    download_called = False
+
+    def _fail_dl(**_kw: object) -> str:
+        nonlocal download_called
+        download_called = True
+        raise AssertionError("setup mode must never download model weights")
+
+    cfg = RunConfig(
+        mode="setup",
+        drive_root=drive_root,
+        model_dir=empty_model_dir,
+        llama_server_path=mock_llama_binary,
+        manifest=manifest,
+        require_a100_80gb=True,  # setup mode must succeed even without an A100!
+        skip_hub_check=True,
+    )
+    runner = V1Runner(cfg, downloader=_fail_dl)
+    summary = runner.run()
+    assert summary["exit_reason"] == "setup_passed"
+    assert summary["mode_result"]["weights_downloaded"] is False
+    assert download_called is False
+    assert (drive_root / "batch" / "pending").is_dir()
+    assert (drive_root / "bin").is_dir()
+
