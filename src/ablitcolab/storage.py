@@ -45,7 +45,7 @@ class PublishVerification:
 
 
 class StorageLayout:
-    """Canonical V1 directory hierarchy rooted at <drive_root>/colab_llm."""
+    """Canonical V1/V2/V3 directory hierarchy rooted at <drive_root>."""
 
     def __init__(self, root: str | Path) -> None:
         self.root = Path(root)
@@ -57,6 +57,10 @@ class StorageLayout:
         self.sessions_dir = self.root / "sessions"
         self.runs_dir = self.root / "runs"
         self.bin_dir = self.root / "bin"
+        self.subagent_dir = self.root / "subagent"
+        self.orchestrator_dir = self.root / "orchestrator"
+        self.experiments_dir = self.root / "experiments"
+        self.live_endpoint_path = self.root / "live_endpoint.json"
 
     def ensure_dirs(self) -> None:
         for directory in (
@@ -69,6 +73,9 @@ class StorageLayout:
             self.sessions_dir,
             self.runs_dir,
             self.bin_dir,
+            self.subagent_dir,
+            self.orchestrator_dir,
+            self.experiments_dir,
         ):
             directory.mkdir(parents=True, exist_ok=True)
 
@@ -79,6 +86,11 @@ class StorageLayout:
 
     def session_dir(self, session_id: str) -> Path:
         path = self.sessions_dir / session_id
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def orchestrator_run_dir(self, workflow_id: str) -> Path:
+        path = self.orchestrator_dir / workflow_id
         path.mkdir(parents=True, exist_ok=True)
         return path
 

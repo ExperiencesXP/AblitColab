@@ -69,11 +69,11 @@ _RE_INIT_SLOTS = re.compile(
 )
 _RE_OFFLOAD = re.compile(r"offloaded\s+(\d+)/(\d+)\s+layers\s+to\s+GPU")
 _RE_INDEXER_CREATE = re.compile(r"creating indexer KV cache,\s*size\s*=\s*(\d+)\s*cells")
-_RE_MODEL_BUF = re.compile(r":\s*([A-Za-z0-9_\-\s]+?)\s+model buffer size\s*=\s*([0-9.]+)\s*MiB")
-_RE_KV_BUF = re.compile(r":\s*([A-Za-z0-9_\-\s]+?)\s+KV buffer size\s*=\s*([0-9.]+)\s*MiB")
-_RE_RS_BUF = re.compile(r":\s*([A-Za-z0-9_\-\s]+?)\s+RS buffer size\s*=\s*([0-9.]+)\s*MiB")
+_RE_MODEL_BUF = re.compile(r"(?:^|:\s+)([A-Za-z0-9_\-\s]+?)\s+model buffer size\s*=\s*([0-9.]+)\s*MiB")
+_RE_KV_BUF = re.compile(r"(?:^|:\s+)([A-Za-z0-9_\-\s]+?)\s+KV buffer size\s*=\s*([0-9.]+)\s*MiB")
+_RE_RS_BUF = re.compile(r"(?:^|:\s+)([A-Za-z0-9_\-\s]+?)\s+RS buffer size\s*=\s*([0-9.]+)\s*MiB")
 _RE_WORK_BUF = re.compile(
-    r":\s*([A-Za-z0-9_\-\s]+?)\s+(compute|output|h_nextn|layer input|rotation)\s+buffer size\s*=\s*([0-9.]+)\s*MiB"
+    r"(?:^|:\s+)([A-Za-z0-9_\-\s]+?)\s+(compute|output|h_nextn|layer input|rotation)\s+buffer size\s*=\s*([0-9.]+)\s*MiB"
 )
 _RE_OOM = re.compile(
     r"(out of memory|cudaMalloc failed|failed to allocate|GGML_ASSERT|bad_alloc)",
@@ -182,6 +182,26 @@ def parse_server_logs(lines: list[str]) -> ParsedServerLogs:
     return parsed
 
 
+def redact_server_command(cmd: list[str]) -> list[str]:
+    """Return a copy of a llama-server argv list with any --api-key value scrubbed."""
+    out: list[str] = []
+    scrub_next = False
+    for token in cmd:
+        if scrub_next:
+            out.append("[REDACTED]")
+            scrub_next = False
+            continue
+        if token == "--api-key":
+            out.append(token)
+            scrub_next = True
+            continue
+        if token.startswith("--api-key="):
+            out.append("--api-key=[REDACTED]")
+            continue
+        out.append(redact_text(token))
+    return out
+
+
 def build_server_command(
     binary_path: str | Path,
     target_shard1_path: str | Path,
@@ -189,7 +209,7 @@ def build_server_command(
     *,
     draft_path: str | Path | None = None,
 ) -> list[str]:
-    """Build explicit llama-server CLI command matching V1 serving profile decisions."""
+    """Build explicit llama-server CLI command matching V1/V2/V3 serving profile decisions."""
     cmd = [
         str(binary_path),
         "-m",
@@ -199,7 +219,7 @@ def build_server_command(
         "--port",
         str(profile.port),
         "-c",
-        str(profile.ctx_size),
+        str(profile.total_ctx_size),
         "-np",
         str(profile.n_slots),
         "-ngl",
@@ -217,8 +237,29 @@ def build_server_command(
         "--slots",
         "--metrics",
     ]
+    if profile.model_alias:
+        cmd.extend(["--alias", profile.model_alias])
+    if profile.api_key:
+        cmd.extend(["--api-key", profile.api_key])
     if profile.jinja:
         cmd.append("--jinja")
+    if profile.default_reasoning_effort is not None:
+        import json as _json
+
+        kwargs_json = _json.dumps(
+            {
+                "reasoning_effort": profile.default_reasoning_effort,
+                "preserve_thinking": bool(profile.preserve_thinking),
+            },
+            separators=(",", ":"),
+        )
+        cmd.extend(["--chat-template-kwargs", kwargs_json])
+    if profile.cache_reuse is not None:
+        cmd.extend(["--cache-reuse", str(profile.cache_reuse)])
+    if profile.slot_prompt_similarity is not None:
+        cmd.extend(["--slot-prompt-similarity", str(profile.slot_prompt_similarity)])
+    if profile.cache_ram_mib is not None:
+        cmd.extend(["--cache-ram", str(profile.cache_ram_mib)])
     if profile.enable_mtp:
         if draft_path is None:
             raise ValueError("profile.enable_mtp=True requires draft_path to the MTP sidecar GGUF")
@@ -291,7 +332,7 @@ class LlamaServerManager:
         self.resource_monitor = resource_monitor
         self.extra_env = dict(extra_env or {})
 
-        self.client = LlamaServerClient(profile.base_url)
+        self.client = LlamaServerClient(profile.base_url, api_key=profile.api_key)
         self._proc: subprocess.Popen[str] | None = None
         self._log_thread: threading.Thread | None = None
         self._log_lock = threading.Lock()
@@ -348,12 +389,13 @@ class LlamaServerManager:
         if timeout <= 0:
             raise ServerStartupError("deadline_exceeded", "Runtime work deadline expired before server start")
 
-        self.last_command = build_server_command(
+        raw_cmd = build_server_command(
             self.binary_path,
             self.target_shard1_path,
             self.profile,
             draft_path=self.draft_path,
         )
+        self.last_command = redact_server_command(raw_cmd)
 
         with self._log_lock:
             self._log_lines.clear()
@@ -371,7 +413,7 @@ class LlamaServerManager:
         t0 = time.monotonic()
         deadline = t0 + timeout
         self._proc = subprocess.Popen(
-            self.last_command,
+            raw_cmd,
             stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT,
             text=True,
@@ -454,7 +496,7 @@ class LlamaServerManager:
                 parsed_logs=parsed,
             )
 
-        # Verify model identity matches loaded shard 1
+        # Verify model identity matches loaded shard 1 (or configured --alias)
         expected_name = self.target_shard1_path.name
         props_model_path = props.get("model_path")
         props_model_alias = props.get("model_alias")
@@ -468,18 +510,22 @@ class LlamaServerManager:
             str(props_model_alias or ""),
             *model_ids,
         ]
-        if not any(expected_name in cand or self.target_shard1_path.stem in cand for cand in identity_candidates):
+        expected_tokens = [expected_name, self.target_shard1_path.stem]
+        if self.profile.model_alias:
+            expected_tokens.append(self.profile.model_alias)
+        if not any(tok in cand for tok in expected_tokens for cand in identity_candidates):
             self.stop(drain_seconds=5.0)
             raise ServerStartupError(
                 "model_identity_mismatch",
-                f"Loaded model identity {identity_candidates!r} does not match expected {expected_name!r}",
+                f"Loaded model identity {identity_candidates!r} does not match expected {expected_tokens!r}",
                 parsed_logs=parsed,
             )
 
-        # Verify single-slot count and EXACT context capacity (reject silent context reduction!)
+        # Verify slot count and EXACT per-slot context capacity (reject silent context reduction!)
         total_slots = int(props.get("total_slots") or len(slots) or 0)
         props_n_ctx = int((props.get("default_generation_settings") or {}).get("n_ctx") or 0)
-        slot0_n_ctx = int(slots[0].get("n_ctx") or 0) if slots else 0
+        slot_ctxs = [int(s.get("n_ctx") or 0) for s in slots if isinstance(s, dict)]
+        slot0_n_ctx = slot_ctxs[0] if slot_ctxs else 0
         log_n_ctx = parsed.n_ctx_slot
 
         if total_slots != self.profile.n_slots:
@@ -490,14 +536,14 @@ class LlamaServerManager:
                 parsed_logs=parsed,
             )
 
-        observed_ctxs = [c for c in (props_n_ctx, slot0_n_ctx, log_n_ctx) if c is not None and c > 0]
+        observed_ctxs = [c for c in (props_n_ctx, *slot_ctxs, log_n_ctx) if c is not None and c > 0]
         if not observed_ctxs or any(c != self.profile.ctx_size for c in observed_ctxs):
             self.stop(drain_seconds=5.0)
             raise ServerStartupError(
                 "context_mismatch",
                 (
-                    f"Silent context reduction or mismatch: requested ctx_size={self.profile.ctx_size}, "
-                    f"observed props={props_n_ctx}, slot0={slot0_n_ctx}, logs={log_n_ctx}"
+                    f"Silent context reduction or mismatch: requested per-slot ctx_size={self.profile.ctx_size}, "
+                    f"observed props={props_n_ctx}, slots={slot_ctxs}, logs={log_n_ctx}"
                 ),
                 parsed_logs=parsed,
             )

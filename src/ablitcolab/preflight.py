@@ -688,7 +688,8 @@ def verify_hf_gated_access(
         )
 
     gated_flag = getattr(info, "gated", manifest.gated)
-    if gated_flag and not resolved_token and hf_api is None:
+    is_gated = bool(gated_flag) and str(gated_flag).strip().lower() not in ("false", "none", "0")
+    if is_gated and not resolved_token and hf_api is None:
         return HubPreflightResult(
             ok=False,
             repo_id=manifest.repo_id,
@@ -760,7 +761,7 @@ def verify_hf_gated_access(
             )
             if not _is_masked_hash(cand):
                 xet_hash = str(cand)
-        if gated_flag and lfs is not None and lfs_sha is None and xet_hash is None:
+        if is_gated and lfs is not None and lfs_sha is None and xet_hash is None:
             return HubPreflightResult(
                 ok=False,
                 repo_id=manifest.repo_id,
@@ -775,7 +776,7 @@ def verify_hf_gated_access(
         resolved_specs.append(spec.with_hub_hashes(sha256=lfs_sha, xet_hash=xet_hash))
 
     # Perform lightweight authenticated HEAD check against shard 1 resolve URL if real HF Hub is used
-    if gated_flag and resolved_token and hf_api is None:
+    if is_gated and resolved_token and hf_api is None:
         try:
             from huggingface_hub import get_hf_file_metadata, hf_hub_url
 

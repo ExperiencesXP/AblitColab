@@ -120,24 +120,65 @@ BASELINE_MODEL_MANIFEST = ModelManifest(
             filename="Qwen3.8-Flash-Next-Uncensored-IQ4_XS-00001-of-00003.gguf",
             size_bytes=44_766_155_936,
             git_oid="339646831e724fe46eb51ca4799c263d6840a320",
+            sha256="28a99b125cb905fc3bdc06baf6266a56b0cbd1b27e833b9142acc2017b673704",
         ),
         ModelFileSpec(
             filename="Qwen3.8-Flash-Next-Uncensored-IQ4_XS-00002-of-00003.gguf",
             size_bytes=44_735_995_008,
             git_oid="e42b022846167d9c615a9a992e39d8cad4b92121",
+            sha256="2a309e0b112fde96ba3bcba5a6b58cc05e5df7bb7fad5a990eaa51df335b0e43",
         ),
         ModelFileSpec(
             filename="Qwen3.8-Flash-Next-Uncensored-IQ4_XS-00003-of-00003.gguf",
             size_bytes=7_971_004_256,
             git_oid="cf88ce38f35e98098dd6208dcbdbf10d3b6b0df3",
+            sha256="ebc43c58e2eaeba1d5bdf62c8cb1f0eac198c4dc01941f771921edeebf574bc3",
         ),
     ),
     mtp_draft=ModelFileSpec(
         filename="Qwen3.8-Flash-Next-Uncensored-MTP-draft.gguf",
         size_bytes=4_135_893_632,
         git_oid="3707e2d9349c71f6111b13a6a26382058ca46827",
+        sha256="ff803fb437e90567c27991fecae2537ea1ed63e8842b0399aa53820f02ae8882",
     ),
 )
+
+# Verified against Hugging Face Hub API on 2026-11-30:
+# https://huggingface.co/api/models/mincon/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF
+# RVN-Q4_K_M-multilingual.gguf is 16,547,400,224 bytes (15.41 GiB), matching the V2-V3
+# multi-worker 27B serving profile in Colab-Inference-Design.md.
+QWEN27B_MODEL_MANIFEST = ModelManifest(
+    repo_id="mincon/Qwen3.8-27B-Heretic-Abliterated-Uncensored-GGUF",
+    revision="e765954e62fceae063c5a52122929d5f104fa41c",
+    quant_name="RVN-Q4_K_M-multilingual",
+    architecture="qwen35",
+    native_context_length=262_144,
+    gated="none",
+    shards=(
+        ModelFileSpec(
+            filename="RVN-Q4_K_M-multilingual.gguf",
+            size_bytes=16_547_400_224,
+            git_oid="c0a07d32a1dfa0aec7a756267314404215731b37",
+            sha256="9ed40ccc8b8432f38b9a85d0ca67928167f5719e8c10bd299e56d34facaf6e61",
+        ),
+    ),
+    mtp_draft=None,
+)
+
+MODEL_MANIFESTS: dict[str, ModelManifest] = {
+    "flash-next-iq4xs": BASELINE_MODEL_MANIFEST,
+    "qwen3.8-27b-q4km": QWEN27B_MODEL_MANIFEST,
+}
+
+
+def get_model_manifest(name: str) -> ModelManifest:
+    """Lookup a pinned model manifest by canonical key."""
+    key = name.strip().lower()
+    if key not in MODEL_MANIFESTS:
+        raise KeyError(
+            f"Unknown model manifest {name!r}; available: {sorted(MODEL_MANIFESTS.keys())}"
+        )
+    return MODEL_MANIFESTS[key]
 
 
 @dataclass(frozen=True)
@@ -311,13 +352,28 @@ class SamplingConfig:
             fields["seed"] = self.seed
         return fields
 
+    def to_pi_sampling_params(self) -> dict[str, Any]:
+        """Return OpenAI-compatible samplingParams block suitable for Pi models.json."""
+        return {
+            "temperature": self.temperature,
+            "top_p": self.top_p,
+            "top_k": self.top_k,
+            "min_p": self.min_p,
+            "presence_penalty": self.presence_penalty,
+            "repeat_penalty": self.repeat_penalty,
+        }
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
 
 @dataclass(frozen=True)
 class ServingProfile:
-    """Exact llama-server configuration for a V1 serving run."""
+    """Exact llama-server configuration for V1, V2, and V3 serving runs.
+
+    `ctx_size` specifies usable context *per slot* (so when `n_slots > 1`, llama-server
+    receives `-c ctx_size * n_slots -np n_slots`, guaranteeing full per-worker windows).
+    """
 
     host: str = "127.0.0.1"
     port: int = 8081
@@ -334,30 +390,62 @@ class ServingProfile:
     spec_type: str = "draft-mtp"
     spec_draft_n_max: int = 2
     reserved_output_tokens: int = DEFAULT_RESERVED_OUTPUT_TOKENS
+    model_alias: str | None = None
+    api_key: str | None = None
+    default_reasoning_effort: str | None = None
+    preserve_thinking: bool = True
+    cache_reuse: int | None = None
+    slot_prompt_similarity: float | None = None
+    cache_ram_mib: int | None = None
     extra_args: tuple[str, ...] = field(default_factory=tuple)
 
     def __post_init__(self) -> None:
         if self.ctx_size <= 0:
             raise ValueError(f"ctx_size must be positive, got {self.ctx_size}")
-        if self.n_slots != 1:
-            raise ValueError(f"V1 requires single-slot serving (n_slots=1), got {self.n_slots}")
-        if self.load_mode != "mmap":
-            raise ValueError(f"V1 requires --load-mode mmap, got {self.load_mode!r}")
-        if self.lazy_mode != "on":
-            raise ValueError(f"V1 requires --lazy-mode on, got {self.lazy_mode!r}")
+        if self.n_slots < 1:
+            raise ValueError(f"n_slots must be >= 1, got {self.n_slots}")
+        if self.n_slots > 1 and self.enable_mtp:
+            raise ValueError(
+                "draft-mtp is forbidden with multiple concurrent slots (n_slots > 1); "
+                "disable enable_mtp when comparing or running multi-slot continuous batching."
+            )
+        if self.load_mode not in ("mmap", "auto", "none", "mlock", "mmap+mlock", "dio"):
+            raise ValueError(f"Invalid load_mode={self.load_mode!r}")
+        if self.lazy_mode not in ("on", "auto", "off"):
+            raise ValueError(f"Invalid lazy_mode={self.lazy_mode!r}")
         if self.flash_attn not in ("on", "off", "auto"):
             raise ValueError(f"Invalid flash_attn={self.flash_attn!r}")
         if self.spec_draft_n_max <= 0:
             raise ValueError(f"spec_draft_n_max must be positive, got {self.spec_draft_n_max}")
+        if (
+            self.default_reasoning_effort is not None
+            and self.default_reasoning_effort not in SUPPORTED_REASONING_EFFORTS
+        ):
+            raise ValueError(
+                f"Unsupported default_reasoning_effort={self.default_reasoning_effort!r}; "
+                f"expected one of {SUPPORTED_REASONING_EFFORTS}"
+            )
+        if self.slot_prompt_similarity is not None and not (0.0 <= self.slot_prompt_similarity <= 1.0):
+            raise ValueError(
+                f"slot_prompt_similarity must be in [0.0, 1.0], got {self.slot_prompt_similarity}"
+            )
+        if self.cache_reuse is not None and self.cache_reuse < 0:
+            raise ValueError(f"cache_reuse must be >= 0, got {self.cache_reuse}")
+        if self.cache_ram_mib is not None and self.cache_ram_mib < -1:
+            raise ValueError(f"cache_ram_mib must be >= -1, got {self.cache_ram_mib}")
+
+    @property
+    def total_ctx_size(self) -> int:
+        return self.ctx_size * self.n_slots
 
     @property
     def base_url(self) -> str:
         return f"http://{self.host}:{self.port}"
 
     def estimated_attention_kv_bytes(self) -> int:
-        """Estimate raw QSA attention KV payload bytes for K and V.
+        """Estimate raw QSA attention KV payload bytes for K and V across all slots.
 
-        At 262,144 tokens with f16 K and V:
+        At 262,144 tokens (1 slot) with f16 K and V:
         12 layers * 262,144 * 2 KV heads * 256 head_dim * 2 (K+V) * 2 bytes = 6 GiB.
         """
         bytes_per_elem = {
@@ -369,7 +457,7 @@ class ServingProfile:
         }
         k_bpe = bytes_per_elem.get(self.cache_type_k, 2.0)
         v_bpe = bytes_per_elem.get(self.cache_type_v, 2.0)
-        elems_per_side = QWEN4EXP_QSA_LAYERS * self.ctx_size * QWEN4EXP_KV_HEADS * QWEN4EXP_HEAD_DIM
+        elems_per_side = QWEN4EXP_QSA_LAYERS * self.total_ctx_size * QWEN4EXP_KV_HEADS * QWEN4EXP_HEAD_DIM
         return int(round(elems_per_side * (k_bpe + v_bpe)))
 
     def with_changes(self, **kwargs: Any) -> "ServingProfile":
@@ -380,7 +468,10 @@ class ServingProfile:
 
     def to_dict(self) -> dict[str, Any]:
         data = asdict(self)
+        if data.get("api_key"):
+            data["api_key"] = "[REDACTED]"
         data["extra_args"] = list(self.extra_args)
+        data["total_ctx_size"] = self.total_ctx_size
         data["estimated_attention_kv_gib"] = round(self.estimated_attention_kv_bytes() / (1024**3), 3)
         return data
 

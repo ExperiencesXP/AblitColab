@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Realistic mock llama-server executable for end-to-end V1 integration and acceptance tests."""
+"""Realistic mock llama-server executable for end-to-end V1, V2, V3, and Gateway integration tests."""
 
 from __future__ import annotations
 
@@ -20,6 +20,8 @@ HELP_TEXT = """\
 usage: llama-server [options]
   -m, --model FNAME
   -md, --spec-draft-model FNAME
+  --alias STRING
+  --api-key KEY
   -c, --ctx-size N
   -np, --parallel N
   -ngl, --gpu-layers N
@@ -31,6 +33,10 @@ usage: llama-server [options]
   --spec-type none,draft-simple,draft-mtp
   --spec-draft-n-max N
   --jinja
+  --chat-template-kwargs JSON
+  --cache-reuse N
+  --slot-prompt-similarity F
+  --cache-ram N
   --slots
   --metrics
 """
@@ -39,7 +45,6 @@ VERSION_TEXT = "version: 12858 (bf062c601)\nbuilt with GNU 13.3.0 for Linux x86_
 
 
 def _simple_tokenize(text: str) -> list[int]:
-    # Deterministic ~1 token per whitespace-separated word/punctuation chunk
     tokens = re.findall(r"\S+", text)
     return [abs(hash(tok)) % 248320 for tok in tokens]
 
@@ -58,6 +63,8 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     p = argparse.ArgumentParser(add_help=False)
     p.add_argument("-m", "--model", required=True)
     p.add_argument("-md", "--spec-draft-model", default=None)
+    p.add_argument("--alias", default=None)
+    p.add_argument("--api-key", default=None)
     p.add_argument("--host", default="127.0.0.1")
     p.add_argument("--port", type=int, default=8080)
     p.add_argument("-c", "--ctx-size", type=int, default=262144)
@@ -71,6 +78,10 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
     p.add_argument("--spec-type", default="none")
     p.add_argument("--spec-draft-n-max", type=int, default=2)
     p.add_argument("--jinja", action="store_true")
+    p.add_argument("--chat-template-kwargs", default=None)
+    p.add_argument("--cache-reuse", type=int, default=None)
+    p.add_argument("--slot-prompt-similarity", type=float, default=None)
+    p.add_argument("--cache-ram", type=int, default=None)
     p.add_argument("--slots", action="store_true")
     p.add_argument("--metrics", action="store_true")
     args, _unknown = p.parse_known_args(argv)
@@ -80,19 +91,44 @@ def _parse_args(argv: list[str]) -> argparse.Namespace:
 class MockServerState:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
-        self.effective_ctx = int(os.environ.get("MOCK_FORCE_CTX", str(args.ctx_size)))
+        self.n_slots = max(1, int(args.parallel))
+        per_slot_default = max(1, int(args.ctx_size) // self.n_slots)
+        self.effective_ctx = int(os.environ.get("MOCK_FORCE_CTX", str(per_slot_default)))
         self.speculative = bool(args.spec_draft_model and args.spec_type == "draft-mtp")
+        self.api_key = args.api_key
         self.lock = threading.Lock()
-        self.is_processing = False
+        self.slot_sem = threading.Semaphore(self.n_slots)
+        self.slots_processing: list[bool] = [False] * self.n_slots
         self.stuck_slot = os.environ.get("MOCK_STUCK_SLOT", "0") == "1"
         self.decode_delay = float(os.environ.get("MOCK_DECODE_DELAY", "0.01"))
         if self.speculative and os.environ.get("MOCK_MTP_DECODE_DELAY"):
             self.decode_delay = float(os.environ["MOCK_MTP_DECODE_DELAY"])
         self.prefill_delay = float(os.environ.get("MOCK_PREFILL_DELAY", "0.01"))
-        self.long_prefill_delay = float(os.environ.get("MOCK_LONG_PREFILL_DELAY", "0.6"))
+        self.long_prefill_delay = float(os.environ.get("MOCK_LONG_PREFILL_DELAY", "0.45"))
         self.mtp_report_draft = os.environ.get("MOCK_MTP_NO_DRAFT_REPORT", "0") != "1"
         self.model_path = args.model
-        self.model_alias = Path(args.model).name
+        self.model_alias = args.alias or Path(args.model).name
+        self.prompt_tokens_total = 0
+        self.predicted_tokens_total = 0
+        self.last_system_prefix: str | None = None
+
+    def acquire_slot(self) -> int:
+        self.slot_sem.acquire()
+        with self.lock:
+            for idx in range(self.n_slots):
+                if not self.slots_processing[idx]:
+                    self.slots_processing[idx] = True
+                    return idx
+            self.slots_processing[0] = True
+            return 0
+
+    def release_slot(self, idx: int, *, stuck: bool = False) -> None:
+        if stuck:
+            return
+        with self.lock:
+            if 0 <= idx < self.n_slots:
+                self.slots_processing[idx] = False
+        self.slot_sem.release()
 
 
 def _choose_response_plan(body: dict[str, Any], state: MockServerState) -> dict[str, Any]:
@@ -112,8 +148,9 @@ def _choose_response_plan(body: dict[str, Any], state: MockServerState) -> dict[
             tool_resp_content = c
 
     joined = "\n".join(all_text)
+    has_pad = "token_pad " in last_user
+    base_prefill = state.long_prefill_delay if has_pad else state.prefill_delay
 
-    # Special test directives
     if "FORCE_TRUNC_THINKING" in last_user:
         return {
             "reasoning": ["Thinking step 1... ", "Thinking step 2... ", "Still reasoning..."],
@@ -135,7 +172,12 @@ def _choose_response_plan(body: dict[str, Any], state: MockServerState) -> dict[
             "reasoning": ["Need tool call."],
             "content": [],
             "tool_calls": [
-                {"index": 0, "id": "call_trunc_0", "type": "function", "function": {"name": "lookup_catalog_entry", "arguments": '{"record_id": "REC-'}},
+                {
+                    "index": 0,
+                    "id": "call_trunc_0",
+                    "type": "function",
+                    "function": {"name": "lookup_catalog_entry", "arguments": '{"record_id": "REC-'},
+                },
             ],
             "finish_reason": "length",
             "prefill_delay": state.prefill_delay,
@@ -149,8 +191,52 @@ def _choose_response_plan(body: dict[str, Any], state: MockServerState) -> dict[
             "prefill_delay": state.prefill_delay,
         }
 
+    # Multi-needle recall fixture (supports padded long-prefill too for V2/V3 concurrent tests!)
+    if "BEGINNING_VERIFICATION_TOKEN=" in last_user:
+        m_b = re.search(r"BEGINNING_VERIFICATION_TOKEN=([^\s]+)", last_user)
+        m_m = re.search(r"MIDDLE_VERIFICATION_TOKEN=([^\s]+)", last_user)
+        m_e = re.search(r"END_VERIFICATION_TOKEN=([^\s]+)", last_user)
+        toks = [
+            f"BEGINNING={m_b.group(1) if m_b else 'NA'} ",
+            f"MIDDLE={m_m.group(1) if m_m else 'NA'} ",
+            f"END={m_e.group(1) if m_e else 'NA'}",
+        ]
+        return {
+            "reasoning": ["Located all three verification tokens across beginning, middle, and end."],
+            "content": toks,
+            "tool_calls": [],
+            "finish_reason": "stop",
+            "prefill_delay": base_prefill,
+        }
+
+    # V2 Orchestrator structured JSON code-review fixture
+    m_rev = re.search(r"Review file `([^`]+)` \(lines 1\.\.(\d+)\):", last_user)
+    if m_rev:
+        rel_path = m_rev.group(1)
+        finding_obj = {
+            "findings": [
+                {
+                    "file": rel_path,
+                    "line_start": 1,
+                    "line_end": 1,
+                    "severity": "low",
+                    "category": "review",
+                    "title": f"Checked {rel_path}",
+                    "detail": f"Verified structure of {rel_path} within supplied snapshot.",
+                    "evidence_quote": "line 1",
+                }
+            ]
+        }
+        return {
+            "reasoning": [f"Reviewing {rel_path} carefully."],
+            "content": [json.dumps(finding_obj)],
+            "tool_calls": [],
+            "finish_reason": "stop",
+            "prefill_delay": state.prefill_delay,
+        }
+
     # Long prefill cancellation fixture
-    if "token_pad " in last_user:
+    if has_pad:
         return {
             "reasoning": ["Analyzing padded ledger..."],
             "content": ["Analysis complete."],
@@ -178,7 +264,12 @@ def _choose_response_plan(body: dict[str, Any], state: MockServerState) -> dict[
                 "reasoning": ["I should call lookup_catalog_entry for REC-4091."],
                 "content": [],
                 "tool_calls": [
-                    {"index": 0, "id": "call_rec_4091", "type": "function", "function": {"name": "lookup_catalog_entry", "arguments": '{"record'}},
+                    {
+                        "index": 0,
+                        "id": "call_rec_4091",
+                        "type": "function",
+                        "function": {"name": "lookup_catalog_entry", "arguments": '{"record'},
+                    },
                     {"index": 0, "function": {"arguments": '_id": "REC-4091"}'}},
                 ],
                 "finish_reason": "tool_calls",
@@ -198,24 +289,6 @@ def _choose_response_plan(body: dict[str, Any], state: MockServerState) -> dict[
                 "prefill_delay": state.prefill_delay,
             }
 
-    # Multi-needle long-context recall fixture
-    if "BEGINNING_VERIFICATION_TOKEN=" in last_user:
-        m_b = re.search(r"BEGINNING_VERIFICATION_TOKEN=([^\s]+)", last_user)
-        m_m = re.search(r"MIDDLE_VERIFICATION_TOKEN=([^\s]+)", last_user)
-        m_e = re.search(r"END_VERIFICATION_TOKEN=([^\s]+)", last_user)
-        toks = [
-            f"BEGINNING={m_b.group(1) if m_b else 'NA'} ",
-            f"MIDDLE={m_m.group(1) if m_m else 'NA'} ",
-            f"END={m_e.group(1) if m_e else 'NA'}",
-        ]
-        return {
-            "reasoning": ["Located all three verification tokens across beginning, middle, and end."],
-            "content": toks,
-            "tool_calls": [],
-            "finish_reason": "stop",
-            "prefill_delay": state.prefill_delay,
-        }
-
     # Interactive recovery memory recall fixture
     if "exact session code I asked you to remember" in last_user:
         m_code = re.search(r"session code for later turns:\s*([A-Z0-9\-]+)", joined)
@@ -229,7 +302,10 @@ def _choose_response_plan(body: dict[str, Any], state: MockServerState) -> dict[
         }
 
     # Smoke / exact echo fixture
-    m_echo = re.search(r"(?:Reply with(?: this exact token and nothing else| exactly)?:\s*)([A-Za-z0-9_\-]+)", last_user)
+    m_echo = re.search(
+        r"(?:Reply with(?: this exact token and nothing else| exactly)?:\s*)([A-Za-z0-9_\-]+)",
+        last_user,
+    )
     if m_echo:
         return {
             "reasoning": ["Straightforward echo request."],
@@ -239,7 +315,6 @@ def _choose_response_plan(body: dict[str, Any], state: MockServerState) -> dict[
             "prefill_delay": state.prefill_delay,
         }
 
-    # MTP checklist / generic generation
     steps = [
         "1. Write payload to a temporary sibling file.\n",
         "2. Flush buffers and call fsync.\n",
@@ -264,11 +339,20 @@ def make_handler(state: MockServerState) -> type[BaseHTTPRequestHandler]:
         def log_message(self, format: str, *args: Any) -> None:  # noqa: A002
             pass
 
+        def _check_auth(self) -> bool:
+            if not state.api_key:
+                return True
+            if self.headers.get("Authorization") == f"Bearer {state.api_key}":
+                return True
+            self._send_json(401, {"error": {"message": "Invalid API key", "type": "authentication_error"}})
+            return False
+
         def _send_json(self, status: int, payload: Any) -> None:
             raw = json.dumps(payload).encode("utf-8")
             self.send_response(status)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(raw)))
+            self.send_header("Connection", "close")
             self.end_headers()
             self.wfile.write(raw)
 
@@ -278,13 +362,15 @@ def make_handler(state: MockServerState) -> type[BaseHTTPRequestHandler]:
             return json.loads(raw.decode("utf-8"))
 
         def do_GET(self) -> None:  # noqa: N802
+            if not self._check_auth():
+                return
             if self.path in ("/health", "/v1/health"):
                 self._send_json(200, {"status": "ok"})
             elif self.path == "/props":
                 self._send_json(
                     200,
                     {
-                        "total_slots": state.args.parallel,
+                        "total_slots": state.n_slots,
                         "model_path": state.model_path,
                         "model_alias": state.model_alias,
                         "build_info": VERSION_TEXT,
@@ -307,22 +393,42 @@ def make_handler(state: MockServerState) -> type[BaseHTTPRequestHandler]:
                 )
             elif self.path == "/slots":
                 with state.lock:
-                    proc = state.is_processing
+                    flags = list(state.slots_processing)
                 self._send_json(
                     200,
                     [
                         {
-                            "id": 0,
+                            "id": idx,
                             "n_ctx": state.effective_ctx,
                             "speculative": state.speculative,
-                            "is_processing": proc,
+                            "is_processing": flags[idx],
                         }
+                        for idx in range(state.n_slots)
                     ],
                 )
+            elif self.path == "/metrics":
+                with state.lock:
+                    active = sum(1 for f in state.slots_processing if f)
+                    pt = state.prompt_tokens_total
+                    gt = state.predicted_tokens_total
+                body = (
+                    f"llamacpp:prompt_tokens_total {pt}\n"
+                    f"llamacpp:tokens_predicted_total {gt}\n"
+                    f"llamacpp:requests_processing {active}\n"
+                ).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "text/plain")
+                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Connection", "close")
+                self.end_headers()
+                self.wfile.write(body)
             else:
                 self._send_json(404, {"error": "not found"})
 
         def do_POST(self) -> None:  # noqa: N802
+            if not self._check_auth():
+                return
+
             if self.path == "/apply-template":
                 body = self._read_json()
                 kwargs = body.get("chat_template_kwargs") or {}
@@ -347,24 +453,47 @@ def make_handler(state: MockServerState) -> type[BaseHTTPRequestHandler]:
 
             if self.path == "/v1/chat/completions":
                 body = self._read_json()
+                kwargs = body.get("chat_template_kwargs") or {}
+                effort = body.get("reasoning_effort") or kwargs.get("reasoning_effort")
+                enable_thinking = kwargs.get("enable_thinking", True)
+                if enable_thinking and effort is not None and effort not in ("low", "medium", "xhigh"):
+                    self._send_json(
+                        400,
+                        {"error": {"message": f"Jinja template error: unsupported reasoning_effort={effort!r}"}},
+                    )
+                    return
+
                 if not body.get("stream"):
                     self._send_json(400, {"error": "V1 mock expects stream=true"})
                     return
-                plan = _choose_response_plan(body, state)
-                with state.lock:
-                    state.is_processing = True
 
-                prompt_text = json.dumps(body.get("messages") or [])
+                plan = _choose_response_plan(body, state)
+                slot_idx = state.acquire_slot()
+
+                messages = body.get("messages") or []
+                sys_prefix = next((str(m.get("content") or "") for m in messages if m.get("role") == "system"), None)
+                prompt_text = json.dumps(messages)
                 prompt_n = max(1, len(_simple_tokenize(prompt_text)))
+
+                cache_n = 0
+                with state.lock:
+                    if sys_prefix and sys_prefix == state.last_system_prefix:
+                        cache_n = len(_simple_tokenize(sys_prefix))
+                        if state.args.cache_reuse is not None:
+                            cache_n = max(cache_n, min(prompt_n, int(state.args.cache_reuse)))
+                    if sys_prefix:
+                        state.last_system_prefix = sys_prefix
+
                 t0 = time.monotonic()
                 cancelled = False
+                pred_n = 0
                 try:
-                    # Simulate prefill in small slices, checking if client closed socket
                     pf_delay = float(plan.get("prefill_delay", state.prefill_delay))
+                    if cache_n > 0 and state.args.cache_reuse is not None:
+                        pf_delay *= 0.5
                     pf_end = time.monotonic() + pf_delay
                     while time.monotonic() < pf_end:
                         time.sleep(min(0.02, max(0.0, pf_end - time.monotonic())))
-                        # Peek non-blocking to detect peer TCP FIN/RST during prefill
                         try:
                             self.connection.setblocking(False)
                             peeked = self.connection.recv(1, 2)  # MSG_PEEK = 2
@@ -391,7 +520,6 @@ def make_handler(state: MockServerState) -> type[BaseHTTPRequestHandler]:
                     prompt_ms = (time.monotonic() - t0) * 1000.0
                     dec_t0 = time.monotonic()
                     dec_delay = float(plan.get("decode_delay", state.decode_delay))
-                    pred_n = 0
 
                     def _emit(chunk_obj: dict[str, Any]) -> None:
                         line = f"data: {json.dumps(chunk_obj)}\n\n".encode("utf-8")
@@ -436,7 +564,7 @@ def make_handler(state: MockServerState) -> type[BaseHTTPRequestHandler]:
 
                     pred_ms = max(1.0, (time.monotonic() - dec_t0) * 1000.0)
                     timings: dict[str, Any] = {
-                        "cache_n": 0,
+                        "cache_n": cache_n,
                         "prompt_n": prompt_n,
                         "prompt_ms": prompt_ms,
                         "prompt_per_second": prompt_n / max(0.001, prompt_ms / 1000.0),
@@ -447,6 +575,10 @@ def make_handler(state: MockServerState) -> type[BaseHTTPRequestHandler]:
                     if state.speculative and state.mtp_report_draft and pred_n > 0:
                         timings["draft_n"] = max(4, pred_n)
                         timings["draft_n_accepted"] = max(2, int(timings["draft_n"] * 0.75))
+
+                    with state.lock:
+                        state.prompt_tokens_total += prompt_n
+                        state.predicted_tokens_total += pred_n
 
                     _emit(
                         {
@@ -468,9 +600,7 @@ def make_handler(state: MockServerState) -> type[BaseHTTPRequestHandler]:
                 except (BrokenPipeError, ConnectionResetError, OSError):
                     cancelled = True
                 finally:
-                    with state.lock:
-                        if not (cancelled and state.stuck_slot):
-                            state.is_processing = False
+                    state.release_slot(slot_idx, stuck=(cancelled and state.stuck_slot))
                 return
 
             self._send_json(404, {"error": "not found"})
@@ -481,7 +611,6 @@ def make_handler(state: MockServerState) -> type[BaseHTTPRequestHandler]:
 def main() -> int:
     args = _parse_args(sys.argv[1:])
 
-    # Simulate OOM / failure conditions via env vars for qualification fallback ladder testing
     oom_ctx = int(os.environ.get("MOCK_OOM_ABOVE_CTX", "0"))
     oom_f16_ctx = int(os.environ.get("MOCK_OOM_F16_AT_CTX", "0"))
     if oom_ctx > 0 and args.ctx_size > oom_ctx:
@@ -498,23 +627,22 @@ def main() -> int:
 
     state = MockServerState(args)
 
-    # Emit authentic llama.cpp startup allocation logs
-    print(f"load_tensors: offloaded 49/49 layers to GPU", flush=True)
-    print(f"load_tensors: CUDA0 model buffer size = 56120.50 MiB", flush=True)
-    print(f"load_tensors: CPU_Mapped model buffer size = 36840.25 MiB", flush=True)
-    print(f"llama_kv_cache: CUDA0 KV buffer size = 6144.00 MiB", flush=True)
+    print("load_tensors: offloaded 49/49 layers to GPU", flush=True)
+    print("load_tensors: CUDA0 model buffer size = 56120.50 MiB", flush=True)
+    print("load_tensors: CPU_Mapped model buffer size = 36840.25 MiB", flush=True)
+    print("llama_kv_cache: CUDA0 KV buffer size = 6144.00 MiB", flush=True)
     print(f"llama_memory_hybrid_idx: creating indexer KV cache, size = {state.effective_ctx} cells", flush=True)
-    print(f"llama_kv_cache: CUDA0 KV buffer size = 512.00 MiB", flush=True)
-    print(f"llama_memory_recurrent: CUDA0 RS buffer size = 256.00 MiB", flush=True)
-    print(f"llama_context: CUDA0 compute buffer size = 1024.00 MiB", flush=True)
-    print(f"llama_context: CUDA0 output buffer size = 947.27 MiB", flush=True)
+    print("llama_kv_cache: CUDA0 KV buffer size = 512.00 MiB", flush=True)
+    print("llama_memory_recurrent: CUDA0 RS buffer size = 256.00 MiB", flush=True)
+    print("llama_context: CUDA0 compute buffer size = 1024.00 MiB", flush=True)
+    print("llama_context: CUDA0 output buffer size = 947.27 MiB", flush=True)
     if state.speculative:
         print("common_speculative_init: creating MTP draft context against target model", flush=True)
         print("load_tensors: CUDA0 model buffer size = 3944.00 MiB", flush=True)
         print("llama_kv_cache: CUDA0 KV buffer size = 512.00 MiB", flush=True)
         print("adding speculative implementation 'draft-mtp'", flush=True)
     print(
-        f"srv load_model: initializing, n_slots = {args.parallel}, "
+        f"srv load_model: initializing, n_slots = {state.n_slots}, "
         f"n_ctx_slot = {state.effective_ctx}, kv_unified = 'true'",
         flush=True,
     )

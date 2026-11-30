@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "ablitcolab"
-version = "0.1.0"
-description = "V1 Colab A100 inference engine for Qwen3.8-Flash-Next (batch, interactive session, qualification, acceptance)"
+version = "0.3.0"
+description = "V1-V3 set-and-forget Colab A100 inference engine, local OpenAI Gateway, and multi-worker suite for Qwen3.8"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -17,6 +17,9 @@ dependencies = [
 colab = [
     "hf_xet>=1.0.0",
     "ipywidgets>=8.0.0",
+]
+drive = [
+    "google-auth>=2.25.0",
 ]
 dev = [
     "pytest>=8.0.0",

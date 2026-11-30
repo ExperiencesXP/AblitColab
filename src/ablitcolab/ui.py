@@ -321,3 +321,67 @@ def launch_notebook_console(
     container = widgets.VBox([status_html, controls_top, transcript_html, prompt_box, controls_btns])
     display(container)
     return container
+
+
+def launch_live_serve_widget(
+    supervisor: Any,
+    *,
+    on_stop: Callable[[str], None] | None = None,
+) -> Any:
+    """Render a compact Colab status + one-click Stop & Release card for live serve/replica modes."""
+    import ipywidgets as widgets
+    from IPython.display import display
+
+    status_html = widgets.HTML()
+    refresh_btn = widgets.Button(description="Refresh Status", icon="refresh")
+    stop_btn = widgets.Button(description="Stop & Release Runtime", button_style="danger", icon="stop")
+    stop_ui_poll = threading.Event()
+
+    def _render() -> None:
+        snap = supervisor.status_snapshot()
+        ep = snap.get("endpoint") or {}
+        state_lbl = "STOPPED" if snap.get("stopped") else "LIVE"
+        color = "#b91c1c" if snap.get("stopped") else "#15803d"
+        idle_rem = max(0.0, (float(snap.get("idle_timeout_seconds") or 0) - float(snap.get("idle_seconds") or 0)) / 60.0)
+        bud_rem = float(snap.get("remaining_work_seconds") or 0) / 60.0
+        status_html.value = (
+            f"<div style='font-family:monospace;font-size:12px;padding:10px;background:#0f172a;color:#e2e8f0;"
+            f"border:1px solid #334155;border-radius:8px;'>"
+            f"<b style='color:{color}'>● {state_lbl}</b> | "
+            f"<b>Preset:</b> {html.escape(str(snap.get('preset')))} | "
+            f"<b>URL:</b> <code>{html.escape(str(ep.get('effective_base_url') or ''))}/v1</code> | "
+            f"<b>Model:</b> <code>{html.escape(str(ep.get('model_id') or ''))}</code><br>"
+            f"<b>Active slots:</b> {snap.get('active_slots')} | "
+            f"<b>Idle countdown:</b> {idle_rem:.1f}m | "
+            f"<b>Budget left:</b> {bud_rem:.1f}m | "
+            f"<b>Stop reason:</b> {html.escape(str(snap.get('stop_reason') or 'running'))}"
+            f"</div>"
+        )
+        if snap.get("stopped"):
+            stop_btn.disabled = True
+            stop_ui_poll.set()
+
+    def _on_stop(_b: Any) -> None:
+        stop_btn.disabled = True
+        stop_ui_poll.set()
+        supervisor.request_stop("user_widget_stop")
+        if on_stop is not None:
+            on_stop("user_widget_stop")
+        _render()
+
+    refresh_btn.on_click(lambda _b: _render())
+    stop_btn.on_click(_on_stop)
+
+    def _bg_refresh() -> None:
+        while not stop_ui_poll.wait(timeout=5.0):
+            try:
+                _render()
+            except Exception:
+                return
+
+    threading.Thread(target=_bg_refresh, name="live-widget-refresh", daemon=True).start()
+    _render()
+    box = widgets.VBox([status_html, widgets.HBox([refresh_btn, stop_btn])])
+    display(box)
+    return box
+

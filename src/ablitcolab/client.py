@@ -261,16 +261,64 @@ def _force_abort_connection(
         pass
 
 
-class LlamaServerClient:
-    """HTTP client for llama-server OpenAI-compatible streaming and monitoring endpoints."""
+def parse_prometheus_metrics(text: str) -> dict[str, float]:
+    """Parse scalar Prometheus metric lines into a {metric_name: float_value} dict."""
+    parsed: dict[str, float] = {}
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = line.split()
+        if len(parts) < 2:
+            continue
+        name = parts[0].split("{", 1)[0]
+        try:
+            parsed[name] = float(parts[-1])
+        except ValueError:
+            continue
+    return parsed
 
-    def __init__(self, base_url: str = "http://127.0.0.1:8081") -> None:
-        parsed = urlparse(base_url)
-        if parsed.scheme != "http":
-            raise ValueError(f"V1 local transport expects http://127.0.0.1:<port>, got {base_url!r}")
-        self.base_url = base_url.rstrip("/")
+
+class LlamaServerClient:
+    """HTTP/HTTPS client for llama-server OpenAI-compatible streaming and monitoring endpoints."""
+
+    def __init__(
+        self,
+        base_url: str = "http://127.0.0.1:8081",
+        *,
+        api_key: str | None = None,
+    ) -> None:
+        raw = base_url.strip().rstrip("/")
+        if raw.endswith("/v1"):
+            raw = raw[:-3].rstrip("/")
+        parsed = urlparse(raw)
+        if parsed.scheme not in ("http", "https"):
+            raise ValueError(f"Expected http:// or https:// base_url, got {base_url!r}")
+        self.base_url = raw
+        self.scheme = parsed.scheme
         self.host = parsed.hostname or "127.0.0.1"
-        self.port = parsed.port or 8081
+        self.port = parsed.port or (443 if self.scheme == "https" else 80)
+        self.base_path = parsed.path.rstrip("/")
+        self.api_key = api_key.strip() if api_key and api_key.strip() else None
+
+    def _full_path(self, path: str) -> str:
+        if not self.base_path:
+            return path
+        return f"{self.base_path}{path}"
+
+    def _make_connection(self, timeout: float) -> http.client.HTTPConnection:
+        eff_timeout = max(0.5, timeout)
+        if self.scheme == "https":
+            return http.client.HTTPSConnection(self.host, self.port, timeout=eff_timeout)
+        return http.client.HTTPConnection(self.host, self.port, timeout=eff_timeout)
+
+    def _headers(self, extra: dict[str, str] | None = None) -> dict[str, str]:
+        hdrs: dict[str, str] = {}
+        if self.api_key:
+            hdrs["Authorization"] = f"Bearer {self.api_key}"
+        if extra:
+            hdrs.update(extra)
+        return hdrs
 
     def _json_request(
         self,
@@ -280,14 +328,14 @@ class LlamaServerClient:
         *,
         timeout: float = 15.0,
     ) -> tuple[int, Any]:
-        conn = http.client.HTTPConnection(self.host, self.port, timeout=max(0.5, timeout))
+        conn = self._make_connection(timeout)
         try:
-            headers = {"Accept": "application/json"}
+            headers = self._headers({"Accept": "application/json"})
             body_bytes: bytes | None = None
             if payload is not None:
                 headers["Content-Type"] = "application/json"
                 body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-            conn.request(method, path, body=body_bytes, headers=headers)
+            conn.request(method, self._full_path(path), body=body_bytes, headers=headers)
             resp = conn.getresponse()
             raw = resp.read()
             if not raw:
@@ -320,6 +368,19 @@ class LlamaServerClient:
         if status != 200 or not isinstance(data, list):
             raise RuntimeError(f"GET /slots returned HTTP {status}: {data}")
         return data
+
+    def metrics(self, *, timeout: float = 5.0) -> dict[str, float]:
+        """Fetch and parse Prometheus /metrics counters from llama-server."""
+        conn = self._make_connection(timeout)
+        try:
+            conn.request("GET", self._full_path("/metrics"), headers=self._headers({"Accept": "text/plain"}))
+            resp = conn.getresponse()
+            raw = resp.read().decode("utf-8", errors="replace")
+            if resp.status != 200:
+                raise RuntimeError(f"GET /metrics returned HTTP {resp.status}: {raw[:300]}")
+            return parse_prometheus_metrics(raw)
+        finally:
+            conn.close()
 
     def apply_template(
         self,
@@ -468,11 +529,7 @@ class LlamaServerClient:
             payload["tool_choice"] = tool_choice
 
         body_bytes = json.dumps(payload, ensure_ascii=False).encode("utf-8")
-        conn = http.client.HTTPConnection(
-            self.host,
-            self.port,
-            timeout=max(1.0, timeout_seconds + 5.0),
-        )
+        conn = self._make_connection(max(1.0, timeout_seconds + 5.0))
 
         abort_state: dict[str, Any] = {"reason": None, "raw_sock": None}
         abort_lock = threading.Lock()
@@ -537,12 +594,14 @@ class LlamaServerClient:
                 raise InterruptedError(already_aborted)
             conn.request(
                 "POST",
-                "/v1/chat/completions",
+                self._full_path("/v1/chat/completions"),
                 body=body_bytes,
-                headers={
-                    "Content-Type": "application/json",
-                    "Accept": "text/event-stream",
-                },
+                headers=self._headers(
+                    {
+                        "Content-Type": "application/json",
+                        "Accept": "text/event-stream",
+                    }
+                ),
             )
             resp = conn.getresponse()
             if resp.status != 200:
