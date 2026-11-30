@@ -320,7 +320,7 @@ class ServingProfile:
     """Exact llama-server configuration for a V1 serving run."""
 
     host: str = "127.0.0.1"
-    port: int = 8080
+    port: int = 8081
     ctx_size: int = 262_144
     n_slots: int = 1
     flash_attn: str = "on"

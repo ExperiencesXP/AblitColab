@@ -55,8 +55,10 @@ class ParsedServerLogs:
     errors: list[str] = field(default_factory=list)
     oom_detected: bool = False
     unsupported_setting_detected: bool = False
+    port_in_use_detected: bool = False
     speculative_initialized: bool = False
     lazy_mode_detected: bool = False
+    log_tail: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
@@ -81,6 +83,7 @@ _RE_UNSUPPORTED = re.compile(
     r"(unknown argument|invalid argument|unsupported|not supported by this context|speculative decoding not supported)",
     re.IGNORECASE,
 )
+_RE_PORT_IN_USE = re.compile(r"couldn't bind HTTP server socket|address already in use", re.IGNORECASE)
 
 
 def parse_server_logs(lines: list[str]) -> ParsedServerLogs:
@@ -93,10 +96,10 @@ def parse_server_logs(lines: list[str]) -> ParsedServerLogs:
         clean_key = " ".join(key.split())
         bucket[clean_key] = round(bucket.get(clean_key, 0.0) + value, 2)
 
-    for raw in lines:
-        line = raw.strip()
-        if not line:
-            continue
+    non_empty = [raw.strip() for raw in lines if raw.strip()]
+    parsed.log_tail = [ln[:400] for ln in non_empty[-20:]]
+
+    for line in non_empty:
         low = line.lower()
 
         if (
@@ -171,6 +174,9 @@ def parse_server_logs(lines: list[str]) -> ParsedServerLogs:
             parsed.errors.append(line[:400])
         if _RE_UNSUPPORTED.search(line):
             parsed.unsupported_setting_detected = True
+            parsed.errors.append(line[:400])
+        if _RE_PORT_IN_USE.search(line):
+            parsed.port_in_use_detected = True
             parsed.errors.append(line[:400])
 
     return parsed
@@ -392,7 +398,12 @@ class LlamaServerManager:
                 # Give log reader a brief moment to flush final lines
                 time.sleep(0.15)
                 parsed = parse_server_logs(self.get_log_lines())
-                code = "oom" if parsed.oom_detected else "server_exited"
+                if parsed.port_in_use_detected:
+                    code = "port_in_use"
+                elif parsed.oom_detected:
+                    code = "oom"
+                else:
+                    code = "server_exited"
                 raise ServerStartupError(
                     code,
                     f"llama-server exited prematurely during startup (rc={self._proc.returncode})",

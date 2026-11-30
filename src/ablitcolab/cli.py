@@ -35,7 +35,7 @@ def _build_parser() -> argparse.ArgumentParser:
     run_p.add_argument("--cache-type-v", default="f16")
     run_p.add_argument("--enable-mtp", action="store_true")
     run_p.add_argument("--spec-draft-n-max", type=int, default=2)
-    run_p.add_argument("--port", type=int, default=8080)
+    run_p.add_argument("--port", type=int, default=8081)
     run_p.add_argument("--budget-hours", type=float, default=2.0)
     run_p.add_argument("--cleanup-reserve-minutes", type=float, default=5.0)
     run_p.add_argument("--auto-build-server", action="store_true")

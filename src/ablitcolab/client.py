@@ -264,13 +264,13 @@ def _force_abort_connection(
 class LlamaServerClient:
     """HTTP client for llama-server OpenAI-compatible streaming and monitoring endpoints."""
 
-    def __init__(self, base_url: str = "http://127.0.0.1:8080") -> None:
+    def __init__(self, base_url: str = "http://127.0.0.1:8081") -> None:
         parsed = urlparse(base_url)
         if parsed.scheme != "http":
             raise ValueError(f"V1 local transport expects http://127.0.0.1:<port>, got {base_url!r}")
         self.base_url = base_url.rstrip("/")
         self.host = parsed.hostname or "127.0.0.1"
-        self.port = parsed.port or 8080
+        self.port = parsed.port or 8081
 
     def _json_request(
         self,
